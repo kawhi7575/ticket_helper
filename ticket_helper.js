@@ -1,10 +1,13 @@
 // ==UserScript==
 // @name         12306 抢票助手 Pro
 // @namespace    http://tampermonkey.net/
-// @version      1.2
+// @version      1.4.2
 // @description  自动查票、下单 
 // @author       kl2
 // @match        https://kyfw.12306.cn/otn/*
+// @noframes
+// @updateURL    none
+// @downloadURL  none
 // @grant        none
 // @license      MIT
 // ==/UserScript==
@@ -62,7 +65,51 @@
     // ==========================================
     const NetworkModule = (() => {
         const BASE_URL = 'https://kyfw.12306.cn';
-        let QUERY_URL = '/otn/leftTicket/query'; 
+        // 不记录响应原文、请求参数、证件或令牌。
+        function fault(message, transient = false) {
+            return Object.assign(new Error(message), {transient});
+        }
+
+        async function read(url, options, asPage = false) {
+            let response, body;
+            try {
+                response = await fetch(BASE_URL + url, {
+                    ...options, cache:'no-store', signal:AbortSignal.timeout(10000)
+                });
+                body = (await response.text()).trim();
+            } catch (error) {
+                throw fault(error.name === 'TimeoutError' ? '请求超时' : '网络请求失败', true);
+            }
+            const http = 'HTTP ' + response.status;
+            if (response.redirected) throw fault(http + '，发生跳转，请在官网核对登录');
+            if (!response.ok) {
+                const temporary = [502,503,504].includes(response.status) && !response.headers.has('retry-after');
+                throw fault(http, temporary);
+            }
+            if (!body) throw fault(http + '，响应为空', true);
+            if (asPage) return body;
+            try {
+                return JSON.parse(body);
+            } catch {
+                if (/^</.test(body)) {
+                    const login = /扫码登录|账号登录|用户登录|loginForm/i.test(body);
+                    throw fault(http + (login ? '，返回登录页，请重新登录' : '，返回网页而非 JSON，请查看官网提示'));
+                }
+                throw fault(http + '，响应格式异常，无法解析 JSON');
+            }
+        }
+
+        async function queryPath(date) {
+            const html = await read('/otn/leftTicket/init', {}, true);
+            const path = html.match(/\bCLeftTicketUrl\s*=\s*['"](leftTicket\/query[A-Za-z0-9]*)['"]/);
+            const min = html.match(/\binit_minPeriod\s*=\s*['"](\d{4}-\d{2}-\d{2})['"]/);
+            const max = html.match(/\binit_maxPeriod\s*=\s*['"](\d{4}-\d{2}-\d{2})['"]/);
+            if (!path || !min || !max) throw new Error('官网查询配置无法识别，请打开官网余票查询页检查');
+            if (!date || date < min[1] || date > max[1]) {
+                throw new Error('官网可查日期为 ' + min[1] + ' 至 ' + max[1]);
+            }
+            return '/otn/' + path[1];
+        }
 
         /**
          * @description 发送 HTTP 请求的通用封装
@@ -74,37 +121,42 @@
             const defaultOptions = {
                 method: 'GET',
                 headers: {
-                    'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
                     'X-Requested-With': 'XMLHttpRequest',
-                    'Referer': 'https://kyfw.12306.cn/otn/leftTicket/init',
-                    'Host': 'kyfw.12306.cn',
-                    'Origin': 'https://kyfw.12306.cn'
+                    ...(options.body ? { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' } : {})
                 },
+                referrer: BASE_URL + '/otn/leftTicket/init'
             };
             const finalOptions = { ...defaultOptions, ...options };
             if (options.headers) {
                 finalOptions.headers = { ...defaultOptions.headers, ...options.headers };
             }
-            const fullUrl = url.startsWith('http') ? url : `${BASE_URL}${url}`;
-            try {
-                // console.log(`[Network] Sending request to: ${fullUrl}`);
-                const response = await fetch(fullUrl, finalOptions);
-                if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-                const contentType = response.headers.get('content-type');
-                if (contentType && contentType.includes('application/json')) {
-                    return await response.json();
-                } else {
-                    const text = await response.text();
-                    try { return JSON.parse(text); } 
-                    catch (e) { return { status: false, messages: ['Response is not JSON', text.substring(0, 200)] }; }
-                }
-            } catch (error) {
-                console.error('[Network] Request failed:', error);
-                throw error;
-            }
+            return read(url, finalOptions);
         }
 
         return {
+            // 仅检查未完成订单，未知结构一律不能作为允许重试的依据。
+            async incomplete(train) {
+                const result = await request('/otn/queryOrder/queryMyOrderNoComplete', {
+                    method:'POST', body:'_json_att='
+                });
+                if (result?.status !== true || result.messages?.length || !Object.hasOwn(result, 'data')) return 'unknown';
+                const data = result.data;
+                if (data === '' && (!result.httpstatus || result.httpstatus === 200)) return 'empty';
+                if (!data || typeof data !== 'object') return 'unknown';
+                if (data.to_page === 'cache' || data.orderCacheDTO) return 'pending';
+                const list = data.orderDBList;
+                if (!Array.isArray(list)) return 'unknown';
+                if (!list.length) return data.to_page === 'db' ? 'empty' : 'unknown';
+                const match = list.some(order => order?.tickets?.some(ticket => {
+                    const dto = ticket?.stationTrainDTO;
+                    return dto?.station_train_code === train.trainCode &&
+                        ticket.start_train_date_page === train.travelDate &&
+                        dto.from_station_telecode === train.fromStation &&
+                        dto.to_station_telecode === train.toStation;
+                }));
+                return match ? 'matched' : 'other';
+            },
+            queryPath,
             /**
              * @description 检查用户是否登录
              * @returns {Promise<boolean>} true 已登录, false 未登录
@@ -113,7 +165,7 @@
                 try {
                     const data = await request('/otn/login/checkUser', { method: 'POST', body: '_json_att=' });
                     return data && data.data && data.data.flag === true;
-                } catch (e) { return false; }
+                } catch (e) { throw new Error('登录检查失败：' + e.message); }
             },
             /**
              * @description 查询余票信息
@@ -123,14 +175,14 @@
              * @param {string} purposeCodes - 乘客类型代码 (默认 'ADULT')
              * @returns {Promise<Object>} 查询结果 JSON
              */
-            async queryTickets(trainDate, fromStation, toStation, purposeCodes = 'ADULT') {
+            async queryTickets(path, trainDate, fromStation, toStation, purposeCodes = 'ADULT') {
                 const params = new URLSearchParams({
                     'leftTicketDTO.train_date': trainDate,
                     'leftTicketDTO.from_station': fromStation,
                     'leftTicketDTO.to_station': toStation,
                     'purpose_codes': purposeCodes
                 });
-                return request(`${QUERY_URL}?${params.toString()}`);
+                return request(`${path}?${params.toString()}`);
             },
             /**
              * @description 提交预订请求 (下单第一步)
@@ -159,14 +211,10 @@
              * @returns {Promise<string>} 页面 HTML 文本，用于提取 Token 和 Key
              */
             async getInitDcPage() {
-                try {
-                    const response = await fetch(`${BASE_URL}/otn/confirmPassenger/initDc`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                        body: '_json_att='
-                    });
-                    return await response.text();
-                } catch (e) { throw e; }
+                return read('/otn/confirmPassenger/initDc', {
+                    method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'},
+                    body:'_json_att='
+                }, true);
             },
             /**
              * @description 获取常用联系人列表
@@ -211,7 +259,7 @@
              * @param {string} token - 提交 Token
              * @returns {Promise<Object>} 排队信息
              */
-            async getQueueCount(trainDate, trainNo, stationTrainCode, seatType, fromStationTelecode, toStationTelecode, token) {
+            async getQueueCount(trainDate, trainNo, stationTrainCode, seatType, fromStationTelecode, toStationTelecode, token, leftTicket, location) {
                  const body = new URLSearchParams({
                     'train_date': new Date(trainDate).toString(),
                     'train_no': trainNo,
@@ -219,9 +267,9 @@
                     'seatType': seatType,
                     'fromStationTelecode': fromStationTelecode,
                     'toStationTelecode': toStationTelecode,
-                    'leftTicket': '', 
+                    'leftTicket': leftTicket,
                     'purpose_codes': '00',
-                    'train_location': '',
+                    'train_location': location,
                     '_json_att': '',
                     'REPEAT_SUBMIT_TOKEN': token
                 });
@@ -258,7 +306,7 @@
                 });
                 return request('/otn/confirmPassenger/confirmSingleForQueue', { method: 'POST', body: body });
             },
-            setQueryUrl(url) { QUERY_URL = url; }
+
         };
     })();
 
@@ -267,7 +315,7 @@
     // ==========================================
     const TicketLogicModule = (() => {
         const SEAT_INDEX_MAP = {
-            '商务座': 32, '一等座': 31, '二等座': 30, '特等座': 32,
+            '商务座': 32, '一等座': 31, '二等座': 30,
             '软卧': 23, '硬卧': 28, '硬座': 29, '无座': 26
         };
 
@@ -279,7 +327,7 @@
         function parseTrainInfo(rawString) {
             if (!rawString) return null;
             const parts = rawString.split('|');
-            if (parts.length < 30) return null;
+            if (parts.length < 33) return null;
 
             return {
                 secretStr: parts[0],
@@ -295,10 +343,8 @@
                 leftTicket: parts[12],
                 trainDate: parts[13],
                 trainLocation: parts[15],
-                tickets: {
-                    '商务座': parts[32] || '', '一等座': parts[31] || '', '二等座': parts[30] || '',
-                    '软卧': parts[23] || '', '硬卧': parts[28] || '', '硬座': parts[29] || '', '无座': parts[26] || ''
-                },
+                tickets: Object.fromEntries(Object.entries(SEAT_INDEX_MAP)
+                    .map(([name, index]) => [name, parts[index] || ''])),
                 raw: rawString
             };
         }
@@ -333,7 +379,7 @@
                         if (info.canBuy !== 'Y') continue;
                         for (const seatName of targetSeats) {
                             const stock = info.tickets[seatName];
-                            if (hasTicket(stock)) {
+                            if (hasTicket(stock) && info.secretStr) {
                                 return {
                                     secretStr: info.secretStr,
                                     trainDate: info.trainDate,
@@ -350,6 +396,17 @@
                     }
                 }
                 return null;
+            },
+            validateSeats(rows, codes, seats) {
+                const invalid = seats.filter(name => !Object.hasOwn(SEAT_INDEX_MAP, name));
+                if (!seats.length || invalid.length) throw new Error('请检查席别：' + (invalid.join('、') || '未填写'));
+                const trains = rows.map(parseTrainInfo).filter(t => t && codes.includes(t.trainCode.toUpperCase()));
+                if (!trains.length) throw new Error('当天未找到目标车次，请核对日期、车站和车次');
+                const offered = Object.keys(SEAT_INDEX_MAP).filter(name =>
+                    trains.some(t => !['', '--', '-'].includes(t.tickets[name].trim())));
+                if (offered.length && !seats.some(name => offered.includes(name))) {
+                    throw new Error('所选席别不匹配。查询结果包含：' + offered.join('、') + '。请手动选择');
+                }
             },
             _parseTrainInfo: parseTrainInfo
         };
@@ -404,73 +461,90 @@
              * @description 执行完整的下单流程 (Submit -> InitDc -> CheckOrder -> GetQueue -> Confirm)
              * @param {Object} trainInfo - 目标车次信息
              * @param {Array<Object>} passengers - 乘客列表
-             * @returns {Promise<Object>} 结果对象 { success: boolean, error?: string }
+             * @returns {Promise<Object>} 结果对象 { queued: boolean, error?: string }
              */
-            async executeOrderSequence(trainInfo, passengers) {
+            async executeOrderSequence(trainInfo, passengers, active = () => true) {
+                let step = '初始预订';
+                let confirmationSent = false;
+                function ensureActive() {
+                    if (!active()) throw new Error('任务已停止');
+                }
                 console.log(`[OrderLogic] Starting order sequence for ${trainInfo.trainCode}`);
                 try {
-                    console.log('[OrderLogic] Step 1: Submitting order request...');
+                    ensureActive();
                     const submitRes = await NetworkModule.submitOrderRequest(
                         trainInfo.secretStr,
-                        trainInfo.trainDate,
-                        trainInfo.trainDate,
-                        trainInfo.fromStation,
-                        trainInfo.toStation
+                        trainInfo.travelDate,
+                        trainInfo.travelDate,
+                        trainInfo.fromName,
+                        trainInfo.toName
                     );
-                    if (submitRes.status && !submitRes.status) {
-                        throw new Error(`Submit failed: ${submitRes.messages ? submitRes.messages.join(',') : 'Unknown error'}`);
+                    ensureActive();
+                    // 只处理确认入队之前的明确缺票拒绝，网络异常不代表拒绝。
+                    const soldOut = /余票不足|票已售完|车票售罄|票额不足/;
+                    if (submitRes?.status === false && Array.isArray(submitRes.messages)
+                        && submitRes.messages.some(msg => soldOut.test(msg))) return {soldOut:true};
+                    if (submitRes?.status !== true || submitRes.data === false) {
+                        throw new Error('官网未接受预订，请查看官网提示');
                     }
                     console.log('[OrderLogic] Step 1 Success');
 
-                    console.log('[OrderLogic] Step 2: Getting token...');
+                    step = '读取确认页';
                     const htmlContent = await NetworkModule.getInitDcPage();
-                    console.log('[OrderLogic] Step 2 HTML Content:', htmlContent);
+                    ensureActive();
                     const tokenMatch = htmlContent.match(REGEX_TOKEN);
                     const keyMatch = htmlContent.match(REGEX_KEY_CHECK);
                     const leftTicketMatch = htmlContent.match(REGEX_LEFT_TICKET);
 
-                    if (!tokenMatch || !keyMatch) throw new Error('Failed to parse Token or KeyCheck.');
-                    if (!leftTicketMatch) throw new Error('Failed to parse leftTicketStr.');
+                    if (!tokenMatch || !keyMatch) throw new Error('确认页缺少必要字段');
+                    if (!leftTicketMatch) throw new Error('确认页缺少余票信息');
 
                     const token = tokenMatch[1];
                     const keyCheckIsChange = keyMatch[1];
                     const leftTicketStr = leftTicketMatch[1];
-                    console.log(`[OrderLogic] Token: ${token}, Key: ${keyCheckIsChange}, LeftTicket: ${leftTicketStr}`);
 
                     const seatCode = SEAT_TYPE_CODE[trainInfo.seatName] || 'O';
                     const { passengerTicketStr, oldPassengerStr } = buildPassengerStrings(passengers, seatCode);
 
-                    console.log('[OrderLogic] Step 3: Checking order info...');
+                    step = '校验订单';
                     const checkRes = await NetworkModule.checkOrderInfo(passengerTicketStr, oldPassengerStr, 'dc', token);
-                    if (!checkRes.data || !checkRes.data.submitStatus) {
-                         throw new Error(`CheckOrderInfo failed: ${checkRes.data ? checkRes.data.errMsg : 'Unknown'}`);
+                    ensureActive();
+                    if (checkRes?.data?.submitStatus === false && soldOut.test(checkRes.data.errMsg)) {
+                        return {soldOut:true};
+                    }
+                    if (checkRes?.status !== true || checkRes.data?.submitStatus !== true) {
+                         throw new Error('官网未通过订单校验');
                     }
                     console.log('[OrderLogic] Step 3 Success');
 
-                    console.log('[OrderLogic] Step 4: Getting queue count...');
-                    const dateStr = trainInfo.trainDate;
-                    const y = dateStr.substring(0, 4), m = dateStr.substring(4, 6), d = dateStr.substring(6, 8);
-                    const dateObj = new Date(`${y}-${m}-${d}`);
+                    step = '检查队列';
+                    const dateObj = new Date(trainInfo.travelDate + 'T00:00:00+08:00');
                     const queueRes = await NetworkModule.getQueueCount(
                         dateObj, trainInfo.trainNo, trainInfo.trainCode, seatCode,
-                        trainInfo.fromStation, trainInfo.toStation, token
+                        trainInfo.fromStation, trainInfo.toStation, token, leftTicketStr, trainInfo.trainLocation
                     );
-                    console.log(`[OrderLogic] Queue info: count=${queueRes.data.countT}, ticket=${queueRes.data.ticket}`);
+                    ensureActive();
+                    if (queueRes?.status !== true || !queueRes.data || queueRes.data.op_2 === 'true' || queueRes.data.op_2 === true) {
+                        throw new Error('排队检查未通过');
+                    }
                     
-                    console.log('[OrderLogic] Step 5: Confirming order...');
+                    step = '确认入队';
+                    confirmationSent = true;
                     const confirmRes = await NetworkModule.confirmSingleForQueue(
                         passengerTicketStr, oldPassengerStr, keyCheckIsChange, token, leftTicketStr, trainInfo.trainLocation
                     );
 
-                    if (confirmRes.data && confirmRes.data.submitStatus) {
-                        console.log('🎉 [OrderLogic] ORDER SUBMITTED SUCCESSFULLY!');
-                        return { success: true };
+                    if (confirmRes?.status === true && confirmRes.data?.submitStatus === true) {
+                        return { queued: true };
                     } else {
-                        throw new Error(`Confirm failed: ${confirmRes.data ? confirmRes.data.errMsg : 'Unknown'}`);
+                        throw new Error('官网未确认排队结果');
                     }
                 } catch (error) {
-                    console.error('[OrderLogic] Order Sequence Failed:', error);
-                    return { success: false, error: error.message };
+                    return {
+                        queued:false, error:step + ' · ' + error.message,
+                        confirmationSent,
+                        retryable:!confirmationSent && error.transient === true
+                    };
                 }
             },
             _buildPassengerStrings: buildPassengerStrings,
@@ -519,11 +593,12 @@
         let state = {
             isRunning: false,
             config: {
-                fromStation: '上海', toStation: '杭州', trainDate: new Date().toISOString().split('T')[0],
+                fromStation: '上海', toStation: '杭州', trainDate: new Date().toLocaleDateString('sv-SE', {timeZone: 'Asia/Shanghai'}),
                 trainCodes: [], seatTypes: [], passengers: []
             },
             passengersList: []
         };
+        let originalTitle;
         let logContainer = null, onStartCallback = null, onStopCallback = null;
 
         /**
@@ -540,8 +615,8 @@
             panel.id = 'ticket-helper-panel';
             panel.innerHTML = `
                 <div class="th-header">
-                    <span>🚄 12306 抢票助手</span>
-                    <span style="font-size:12px; cursor:pointer;" onclick="document.getElementById('ticket-helper-panel').style.display='none'">✕</span>
+                    <span>🚄 12306 抢票助手 1.4.2</span>
+                    <span style="font-size:12px; cursor:pointer;" id="th-close">✕</span>
                 </div>
                 <div class="th-body">
                     <div class="th-form-group">
@@ -549,16 +624,18 @@
                         <input type="date" class="th-input" id="th-date" value="${state.config.trainDate}">
                     </div>
                     <div class="th-form-group">
-                        <label>定时抢票 (可选)</label>
-                        <input type="time" class="th-input" id="th-start-time" step="1">
-                        <div style="font-size:12px; color:#666; margin-top:2px;">设置后将在指定时间自动开始抢票</div>
+                        <label for="th-start-time">开售日期和时间（北京时间，留空立即开始）</label>
+                        <input type="datetime-local" class="th-input" id="th-start-time" step="1">
+                        <label for="th-duration">最多查票几分钟（1–60）</label>
+                        <input type="number" class="th-input" id="th-duration" min="1" max="60" value="10">
+                        <small>可切到后台。请保持登录、电脑唤醒，不要刷新或关闭此页。</small>
                     </div>
                     <div class="th-form-group" style="display:flex; gap:10px;">
                         <div style="flex:1"><label>出发站 (中文)</label><input type="text" class="th-input" id="th-from" value="${state.config.fromStation}" placeholder="如 上海"></div>
                         <div style="flex:1"><label>到达站 (中文)</label><input type="text" class="th-input" id="th-to" value="${state.config.toStation}" placeholder="如 杭州"></div>
                     </div>
                     <div class="th-form-group">
-                        <label>目标车次 (逗号分隔)</label>
+                        <label>车次按优先级排列（逗号分隔，只订一趟）</label>
                         <input type="text" class="th-input" id="th-trains" placeholder="如 G123,G456">
                     </div>
                     <div class="th-form-group">
@@ -572,6 +649,9 @@
                         </div>
                         <button id="th-refresh-passengers" style="margin-top:5px; font-size:12px; padding:2px 5px;">刷新乘车人</button>
                     </div>
+                    <a href="/otn/view/train_order.html" target="_blank" rel="noopener noreferrer">核对官网未完成订单 ↗</a>
+                    <div id="th-status" role="status" style="padding:8px 0;color:#164e90;line-height:1.5">未启动</div>
+                    <button id="th-preview" type="button" class="th-btn" style="color:#234;margin-bottom:6px">仅查一次（不下单）</button>
                     <button id="th-action-btn" class="th-btn th-btn-primary">开始抢票</button>
                     <div class="th-log-area" id="th-logs"><div class="th-log-entry th-log-info">面板已就绪...</div></div>
                 </div>
@@ -586,6 +666,11 @@
          * @description 绑定 UI 事件监听器
          */
         function bindEvents() {
+            document.getElementById('th-close').addEventListener('click', () => {
+                if (state.isRunning) stop();
+                document.getElementById('ticket-helper-panel').style.display = 'none';
+            });
+            document.getElementById('th-preview').addEventListener('click', () => preview(getConfig()));
             document.getElementById('th-action-btn').addEventListener('click', () => {
                 state.isRunning ? stop() : start();
             });
@@ -593,6 +678,7 @@
                 log('正在获取乘客列表...', 'info');
                 try {
                     const res = await NetworkModule.getPassengerDTOs();
+                    if (state.isRunning) return;
                     if (res.data && res.data.normal_passengers) {
                         state.passengersList = res.data.normal_passengers;
                         renderPassengers(state.passengersList);
@@ -609,13 +695,13 @@
         function renderPassengers(list) {
             const container = document.getElementById('th-passenger-list');
             container.innerHTML = '';
-            list.forEach(p => {
+            list.forEach((p, index) => {
                 const isStudent = p.passenger_type_name === '学生' || p.passenger_type === '3';
                 const div = document.createElement('div');
                 div.style.marginBottom = '4px';
                 
                 let html = `<label style="display:inline-flex; align-items:center; margin-right:10px; font-weight:normal;">
-                    <input type="checkbox" class="th-p-check" value="${p.passenger_name}" data-full='${JSON.stringify(p)}'> ${p.passenger_name}
+                    <input type="checkbox" class="th-p-check" value="${index}"><span></span>
                 </label>`;
                 
                 if (isStudent) {
@@ -625,6 +711,7 @@
                 }
                 
                 div.innerHTML = html;
+                div.querySelector('span').textContent = p.passenger_name;
                 container.appendChild(div);
             });
         }
@@ -642,13 +729,14 @@
             const from = stationMap[fromName] || fromName;
             const to = stationMap[toName] || toName;
 
-            const trains = document.getElementById('th-trains').value.split(/[,，]/).map(s => s.trim()).filter(s => s);
+            const trains = document.getElementById('th-trains').value.toUpperCase().split(/[,，]/).map(s => s.trim()).filter(s => s);
             const seats = document.getElementById('th-seats').value.split(/[,，]/).map(s => s.trim()).filter(s => s);
             const startTime = document.getElementById('th-start-time').value;
+            const duration = Number(document.getElementById('th-duration').value);
             
             const selectedPassengers = [];
             document.querySelectorAll('#th-passenger-list .th-p-check:checked').forEach(checkbox => {
-                const passengerData = JSON.parse(checkbox.dataset.full);
+                const passengerData = { ...state.passengersList[Number(checkbox.value)] };
                 // 检查同一行是否勾选了“学生票”
                 const parentDiv = checkbox.closest('div');
                 const studentCheck = parentDiv.querySelector('.th-p-student-check');
@@ -657,7 +745,7 @@
                 }
                 selectedPassengers.push(passengerData);
             });
-            return { trainDate: date, fromStation: from, toStation: to, trainCodes: trains, seatTypes: seats, passengers: selectedPassengers, startTime: startTime };
+            return { trainDate: date, fromName, toName, fromStation: from, toStation: to, trainCodes: [...new Set(trains)], seatTypes: seats, passengers: selectedPassengers, startTime, duration };
         }
 
         /**
@@ -667,8 +755,22 @@
             const config = getConfig();
             if (config.trainCodes.length === 0) return log('请输入目标车次', 'warn');
             if (config.passengers.length === 0) return log('请选择至少一位乘车人', 'warn');
+            if (!config.trainDate || !config.seatTypes.length) return log('请填写日期和席别', 'warn');
+            if (![config.fromStation, config.toStation].every(code => /^[A-Z]{3}$/.test(code))) {
+                return log('无法识别站名，请检查站名或等待站点表加载', 'warn');
+            }
+            if (!document.getElementById('th-start-time').checkValidity()) return log('请填完整开售时间或清空', 'warn');
+            try { schedule(config); } catch (error) { return log(error.message, 'warn'); }
+            const summary = `${config.trainDate} ${config.fromName} → ${config.toName}，${config.passengers.length} 人\n`
+                + `${config.trainCodes.join('、')}，${config.seatTypes.join('、')}\n`;
+            const when = config.startTime ? config.startTime.replace('T', ' ') + ' 北京时间' : '立即开始';
+            if (!window.confirm(summary + when + '，最多查票 ' + config.duration + ' 分钟。\n按优先级自动预订第一趟匹配的车次，只提交一单。确认启动？')) return;
             state.config = config;
+            originalTitle ??= document.title;
+            document.title = '【定时查票】' + originalTitle;
             state.isRunning = true;
+            freezeInputs(true);
+            document.getElementById('th-preview').disabled = true;
             const btn = document.getElementById('th-action-btn');
             btn.textContent = '停止抢票'; btn.className = 'th-btn th-btn-danger';
             log('开始抢票任务...', 'info');
@@ -678,11 +780,25 @@
         /**
          * @description 停止任务
          */
+        function freezeInputs(disabled) {
+            document.querySelectorAll('#ticket-helper-panel input, #th-refresh-passengers')
+                .forEach(field => { field.disabled = disabled; });
+        }
+
+        function status(message) {
+            document.getElementById('th-status').textContent = message;
+            if (!state.isRunning && originalTitle) document.title = '【' + message.split('，')[0].slice(0, 16) + '】' + originalTitle;
+        }
+
         function stop() {
+            document.title = originalTitle;
             state.isRunning = false;
+            freezeInputs(false);
+            status('已停止，请核对官网订单');
+            document.getElementById('th-preview').disabled = false;
             const btn = document.getElementById('th-action-btn');
             btn.textContent = '开始抢票'; btn.className = 'th-btn th-btn-primary';
-            log('任务已停止', 'warn');
+            log('已停止后续请求，已发出的请求无法撤回', 'warn');
             if (onStopCallback) onStopCallback();
         }
 
@@ -697,6 +813,7 @@
             entry.className = `th-log-entry th-log-${type}`;
             const time = new Date().toLocaleTimeString();
             entry.textContent = `[${time}] ${msg}`;
+            if (logContainer.childElementCount >= 100) logContainer.firstElementChild.remove();
             logContainer.appendChild(entry);
             logContainer.scrollTop = logContainer.scrollHeight;
         }
@@ -724,6 +841,7 @@
         return {
             init: (startCb, stopCb) => { createPanel(); onStartCallback = startCb; onStopCallback = stopCb; log('抢票助手 UI 已初始化', 'success'); },
             log: log,
+            stop, status,
             getIsRunning: () => state.isRunning
         };
     })();
@@ -731,244 +849,221 @@
     // ==========================================
     // 5. Main Logic (主控)
     // ==========================================
-    let checkInterval = null;
-    let isChecking = false;
-    let countdownInterval = null;
+    let generation = 0;
+    let cancelWait;
 
-    /**
-     * @description 生成随机的保活等待时间
-     * @param {Object} config - 配置对象 (未使用)
-     * @returns {Promise<number>} 随机毫秒数 (30000 - 60000)
-     */
-    async function keepAlive(config) {
-        // 随机等待 30s - 60s
-        const randomDelay = Math.floor(Math.random() * (60000 - 30000 + 1)) + 30000;
-        return randomDelay;
+    async function lookup(config, path, waiting = false) {
+        const { trainDate, fromStation, toStation, trainCodes, seatTypes } = config;
+        const result = await NetworkModule.queryTickets(path, trainDate, fromStation, toStation);
+        if (result?.status !== true || !Array.isArray(result.data?.result)) {
+            throw new Error('官网未返回有效余票，请检查官网查询页及登录状态');
+        }
+        const rows = result.data.result;
+        // 开售瞬间车次列表可能还没更新。只读检查仍立即报告缺少车次。
+        if (waiting && !rows.some(row => trainCodes.includes(row.split('|')[3]?.toUpperCase()))) return null;
+        TicketLogicModule.validateSeats(rows, trainCodes, seatTypes);
+        for (const code of trainCodes) {
+            const match = TicketLogicModule.findTargetTrain(rows, code, seatTypes);
+            if (match) return { ...match, travelDate: trainDate, fromName: config.fromName, toName: config.toName };
+        }
+        return null;
     }
 
-    /**
-     * @description 发送保活请求 (混合策略：查票/模拟下单/检查登录)
-     * @param {Object} config - 配置对象
-     */
-    async function sendKeepAliveRequest(config) {
-         // 随机策略：
-         // 40% 查票 (模拟浏览)
-         // 20% 检查登录 (轻量保活)
-         // 40% 请求下单页 (深度保活 & 预热)
-        const rand = Math.random();
+    // 只读路径没有排队、定时器或提交逻辑。
+    async function preview(config) {
+        if (UIModule.getIsRunning()) return;
+        if (!config.trainCodes.length || ![config.fromStation, config.toStation].every(x => /^[A-Z]{3}$/.test(x))) {
+            return UIModule.log('请先填好车站和车次', 'warn');
+        }
+        const button = document.getElementById('th-preview');
+        button.disabled = true;
         try {
-            if (rand < 0.4) {
-                console.log('[KeepAlive] Sent silent query tickets request');
-                const { trainDate, fromStation, toStation } = config;
-                const queryRes = await NetworkModule.queryTickets(trainDate, fromStation, toStation);
-                if (!queryRes || !queryRes.status || !queryRes.data || !queryRes.data.result) {
-                    console.warn('[KeepAlive] 查票接口返回异常,可能已失效');
-                } else {
-                    console.log('[KeepAlive] 查票接口返回正常');
-                }
-            } else if (rand < 0.8) {
-                // 请求下单页面，这是最强的保活，同时检测 session 是否假死
-                
-                // 1. 先发起一个模拟的 submitOrderRequest (无需真实参数，只需让服务器认为我们在提交订单流程中)
-                // 这一步对于激活 Order Session 非常关键
-                try {
-                    const { trainDate, fromStation, toStation } = config;
-                    // 使用空的 secretStr 模拟请求，通常会返回 false，但足以激活 Session
-                    await NetworkModule.submitOrderRequest('', trainDate, trainDate, fromStation, toStation);
-                } catch (e) { /* 忽略错误，这只是保活 */ }
-
-                // 2. 然后再请求 initDc
-                const html = await NetworkModule.getInitDcPage();
-                const tokenMatch = html.match(OrderLogicModule.REGEX_TOKEN);
-                const keyMatch = html.match(OrderLogicModule.REGEX_KEY_CHECK);
-                const leftTicketMatch = html.match(OrderLogicModule.REGEX_LEFT_TICKET);
-                // console.log('html:', html);
-                
-                console.log('[KeepAlive] Sent initDc request (Deep Keep-Alive)')
-                // if (html && (tokenMatch === null || keyMatch === null || leftTicketMatch === null)) {
-                //     UIModule.log('⚠️ 警告:检测到会话可能已失效(下单页缺少Token/Key/LeftTicket)，建议立即刷新重新登录！', 'error');
-                // } else {
-                //     console.log('[KeepAlive] Sent initDc request (Deep Keep-Alive)');
-                //     console.log('token:', tokenMatch[1]);
-                //     console.log('key:', keyMatch[1]);
-                //     console.log('leftTicket:', leftTicketMatch[1]);
-                // }
-            } else {
-                console.log('[KeepAlive] Sent check user request');
-                const isLoggedIn = await NetworkModule.checkLoginStatus();
-                if (!isLoggedIn) {
-                    console.warn('[KeepAlive] 未登录,跳过保活请求');
-                }
-            }
-        } catch (e) {
-            console.error('[KeepAlive] Request failed', e);
+            const path = await NetworkModule.queryPath(config.trainDate);
+            const train = await lookup(config, path);
+            UIModule.log(train ? '有余票：' + train.trainCode + ' ' + train.seatName : '查询完成，所选席别暂无余票');
+        } catch (error) {
+            UIModule.log('查询失败：' + error.message, 'error');
+        } finally {
+            button.disabled = UIModule.getIsRunning();
         }
     }
 
-    /**
-     * @description 启动抢票任务 (入口)
-     * @param {Object} config - 配置对象
-     */
-    async function startTask(config) {
-        if (isChecking) return;
-        
-        const { trainDate, fromStation, toStation, trainCodes, seatTypes, passengers, startTime } = config;
-
-        // 如果设置了定时抢票，且时间未到，则进入倒计时模式
-        if (startTime) {
-            const now = new Date();
-            const [h, m, s] = startTime.split(':').map(Number);
-            const targetTime = new Date();
-            targetTime.setHours(h, m, s || 0, 0);
-
-            // 如果目标时间已过，假设是明天的这个时间（或者直接开始？这里逻辑取直接开始，或者提示用户）
-            // 通常抢票场景是当天稍晚的时间。如果设置的时间已经过去了，就直接开始吧，或者提示警告。
-            // 这里为了保险，如果设置的时间比现在晚，就倒计时；如果早，就直接开始。
-            if (targetTime > now) {
-                isChecking = true; // 标记为运行中，防止重复点击
-                UIModule.log(`已设置定时抢票，目标时间: ${startTime}`, 'info');
-                // UIModule.log('提示: 请保持页面在前台运行，以防浏览器休眠导致抢票失败', 'warn');
-                
-                let nextKeepAliveTime = Date.now() + await keepAlive(config);
-
-                // 启动倒计时
-                countdownInterval = setInterval(async () => {
-                    if (!UIModule.getIsRunning()) {
-                        clearInterval(countdownInterval);
-                        isChecking = false;
-                        return;
-                    }
-                    
-                    const currentNow = new Date();
-                    const diff = targetTime - currentNow;
-                    
-                    if (diff <= 0) {
-                        clearInterval(countdownInterval);
-                        UIModule.log('⏰ 时间到！开始抢票！', 'success');
-                        isChecking = false; // 重置标志位以便 executeTask 能正常运行
-                        executeTask(config);
-                    } else {
-                        // 动态随机间隔保活
-                        // 为了避免在即将抢票的关键时刻（例如最后2分钟）发送保活请求导致网络拥堵或被风控
-                        // 我们设置一个阈值：如果距离目标时间小于 120000ms (2分钟)，则停止发送新的保活请求
-                        if (diff > 120000 && Date.now() >= nextKeepAliveTime) {
-                             await sendKeepAliveRequest(config);
-                             nextKeepAliveTime = Date.now() + await keepAlive(config);
-                        }
-                        
-                        // 显示倒计时
-                        const hours = Math.floor(diff / 3600000);
-                        const minutes = Math.floor((diff % 3600000) / 60000);
-                        const seconds = Math.floor((diff % 60000) / 1000);
-                        // 可以在日志里刷屏，也可以只在最后几秒刷。这里为了简洁，每10秒或最后10秒输出日志
-                        if (diff < 10000 || diff % 10000 < 1000) {
-                             UIModule.log(`倒计时: ${hours}时${minutes}分${seconds}秒`, 'info');
-                        }
-                    }
-                }, 1000);
-                return;
-            } else {
-                 UIModule.log('设置的时间已过，立即开始抢票', 'warn');
-            }
+    function schedule(config, now = Date.now()) {
+        const { startTime, duration, trainDate } = config;
+        const start = startTime ? Date.parse(startTime + '+08:00') : now;
+        if (!Number.isFinite(start) || start < now) throw new Error('开售时间已过或无效，请重新设置');
+        if (start >= Date.parse(trainDate + 'T00:00:00+08:00') + 86400000) {
+            throw new Error('开售日期不能晚于出发日期');
         }
-
-        executeTask(config);
+        if (!Number.isInteger(duration) || duration < 1 || duration > 60) {
+            throw new Error('查票时长请填 1 至 60 的整数');
+        }
+        return { start, end: start + duration * 60000 };
     }
 
-    /**
-     * @description 执行具体的抢票逻辑 (轮询查票 -> 下单)
-     * @param {Object} config - 配置对象
-     */
-    async function executeTask(config) {
-        if (isChecking) return;
-        isChecking = true;
-        
-        const { trainDate, fromStation, toStation, trainCodes, seatTypes, passengers } = config;
-        UIModule.log(`目标: ${trainDate} ${fromStation}->${toStation} [${trainCodes.join(',')}]`, 'info');
-        
-        // 简单校验简码格式 (全大写字母)
-        if (!/^[A-Z]+$/.test(fromStation) || !/^[A-Z]+$/.test(toStation)) {
-            UIModule.log('警告: 站点似乎未转换为简码，请检查配置或输入简码', 'warn');
-        }
-
-        try {
-            const loginStatus = await NetworkModule.checkLoginStatus();
-            if (!loginStatus) {
-                UIModule.log('未登录，请先登录！', 'error');
-                isChecking = false;
-                // 如果是定时任务，此时停止会很尴尬。但未登录确实没法抢。
-                return;
-            }
-        } catch (e) { UIModule.log('检查登录状态失败', 'error'); }
-
-        const doCheck = async () => {
-            if (!UIModule.getIsRunning()) {
-                clearInterval(checkInterval);
-                isChecking = false;
-                return;
-            }
-
-            try {
-                UIModule.log('正在查票...', 'info');
-                const queryRes = await NetworkModule.queryTickets(trainDate, fromStation, toStation);
-                
-                if (!queryRes.status || !queryRes.data.result) {
-                    UIModule.log('查票接口返回异常', 'warn');
-                    return;
-                }
-
-                let targetTrain = null;
-                for (const code of trainCodes) {
-                    const train = TicketLogicModule.findTargetTrain(queryRes.data.result, code, seatTypes);
-                    if (train) { targetTrain = train; break; }
-                }
-
-                if (targetTrain) {
-                    UIModule.log(`🎉 发现有票: ${targetTrain.trainCode} (${targetTrain.seatName})`, 'success');
-                    UIModule.log('正在尝试下单...', 'info');
-                    
-                    clearInterval(checkInterval);
-                    isChecking = false; 
-
-                    const orderResult = await OrderLogicModule.executeOrderSequence(targetTrain, passengers);
-                    
-                    if (orderResult.success) {
-                        UIModule.log('✅ 下单成功！请尽快支付！', 'success');
-                        alert('抢票成功！请尽快支付！');
-                    } else {
-                        UIModule.log(`❌ 下单失败: ${orderResult.error}`, 'error');
-                        UIModule.log('3秒后自动重试...', 'warn');
-                        setTimeout(() => {
-                            if (UIModule.getIsRunning()) {
-                                isChecking = false;
-                                executeTask(config);
-                            }
-                        }, 3000);
-                    }
-                } else {
-                    // UIModule.log('暂无符合条件的车票', 'info'); 
-                }
-
-            } catch (e) {
-                UIModule.log(`查票出错: ${e.message}`, 'error');
-            }
-        };
-
-        doCheck();
-        checkInterval = setInterval(doCheck, 2000); // 2秒轮询
-    }
-
-    /**
-     * @description 停止所有任务 (清理定时器)
-     */
     function stopTask() {
-        if (checkInterval) { clearInterval(checkInterval); checkInterval = null; }
-        if (countdownInterval) { clearInterval(countdownInterval); countdownInterval = null; }
-        isChecking = false;
-        UIModule.log('已停止刷票', 'warn');
+        ++generation;
+        cancelWait?.();
+    }
+
+    // 每次唤醒重新核对绝对时间，避免长定时器溢出或系统休眠后补下单。
+    async function waitUntil(target, active) {
+        while (active() && Date.now() < target) {
+            await new Promise(resolve => {
+                const timer = setTimeout(done, Math.min(target - Date.now(), 86400000));
+                function done() {
+                    clearTimeout(timer);
+                    cancelWait = undefined;
+                    resolve();
+                }
+                cancelWait = done;
+            });
+        }
+    }
+
+    async function startTask(config) {
+        const id = ++generation;
+        const current = () => generation === id && UIModule.getIsRunning();
+        try {
+            const timing = schedule(config);
+            if (!navigator.locks) throw new Error('无法检查重复任务，请在 Chrome 官网购票页重试');
+            await navigator.locks.request('ticket-helper-single-order', {ifAvailable:true}, async lock => {
+                if (!current()) return;
+                if (!lock) throw new Error('另一标签页已有任务，未重复启动');
+                await executeTask(config, id, timing);
+            });
+        } catch (error) {
+            if (current()) finish(error.message);
+        }
+    }
+
+    function finish(message) {
+        UIModule.stop();
+        UIModule.status(message);
+        UIModule.log(message, 'warn');
+    }
+
+    async function verifyOrder(train) {
+        try {
+            return await NetworkModule.incomplete(train);
+        } catch {
+            return 'unknown';
+        }
+    }
+
+    const orderHints = {
+        matched:'查到同日同车次同区间未完成订单，请核对乘车人、席位和付款倒计时',
+        other:'有未完成订单，尚未确认是否为本次车票',
+        pending:'有排队记录，尚未确认锁座',
+        empty:'暂未查到未完成订单',
+        unknown:'官网订单状态无法确认'
+    };
+
+    async function executeTask(config, id, timing = schedule(config)) {
+        const active = () => id === generation && UIModule.getIsRunning();
+        const {start, end} = timing;
+        const inWindow = () => active() && Date.now() >= start && Date.now() < end;
+        try {
+            if (!active()) return;
+            if (config.startTime) {
+                const label = '等待 ' + config.startTime.replace('T',' ') + '（北京时间） · ' + config.trainCodes.join(' → ');
+                UIModule.status(label);
+                UIModule.log(label);
+                await waitUntil(start - 30000, active);
+            }
+            if (!active()) return;
+            if (Date.now() >= end) return finish('已错过查票时段，未提交订单');
+            UIModule.status('正在检查官网配置和登录状态');
+            const [prepared, loggedIn] = await Promise.all([
+                NetworkModule.queryPath(config.trainDate).catch(error => {
+                    // 跨午夜开售时，官网可能尚未切换预售日期。
+                    if (Date.now() < start && error.message.includes('官网可查日期')) return null;
+                    throw error;
+                }),
+                NetworkModule.checkLoginStatus()
+            ]);
+            if (!active()) return;
+            if (!loggedIn) throw new Error('无法确认登录，请在官网重新登录后再启动');
+            if (Date.now() < start) {
+                UIModule.status('登录检查通过，等待北京时间 ' + config.startTime);
+                await waitUntil(start, active);
+            }
+            if (!active()) return;
+            if (!inWindow()) return finish('已错过查票时段，未提交订单');
+            let path = prepared || await NetworkModule.queryPath(config.trainDate);
+            const unavailable = new Set();
+            let count = 0, queryFailures = 0, retriedOrder = false;
+            while (inWindow()) {
+                UIModule.status('正在查询第 ' + (++count) + ' 次 · ' + config.trainCodes.join(' → '));
+                const trainCodes = config.trainCodes.filter(code => !unavailable.has(code));
+                let train;
+                try {
+                    train = await lookup({...config,trainCodes}, path, true);
+                    queryFailures = 0;
+                } catch (error) {
+                    if (!inWindow()) break;
+                    if (!error.transient || queryFailures >= 2) throw error;
+                    const seconds = ++queryFailures * 3;
+                    UIModule.log('查询余票 · ' + error.message + '，' + seconds + ' 秒后再查', 'warn');
+                    await waitUntil(Math.min(end, Date.now() + seconds * 1000), active);
+                    continue;
+                }
+                if (!inWindow()) break;
+                if (!train) {
+                    unavailable.clear();
+                    if (count === 1) UIModule.log('尚未匹配，继续等待余票');
+                    await waitUntil(Math.min(end, Date.now() + 2000), active);
+                    continue;
+                }
+                const label = train.trainCode + ' ' + train.seatName;
+                UIModule.status('正在尝试预订 ' + label);
+                UIModule.log('正在尝试预订 ' + label);
+                // 串行提交，只有明确缺票且尚未发出确认请求才尝试备选。
+                const result = await OrderLogicModule.executeOrderSequence(train, config.passengers, inWindow);
+                if (!active()) return;
+                if (result.soldOut) {
+                    UIModule.log(label + ' 余票不足，重新检查其他车次', 'warn');
+                    unavailable.add(train.trainCode.toUpperCase());
+                    if (unavailable.size >= config.trainCodes.length) {
+                        unavailable.clear();
+                        await waitUntil(Math.min(end, Date.now() + 2000), active);
+                    }
+                    continue;
+                }
+                const reason = result.queued ? label + ' 排队请求已受理' : result.error;
+                UIModule.log(reason, 'warn');
+                UIModule.status('核对官网未完成订单中…');
+                const state = await verifyOrder(train);
+                if (!active()) return;
+                if (result.retryable && !result.confirmationSent && !result.queued &&
+                    state === 'empty' && !retriedOrder && end - Date.now() > 3000) {
+                    retriedOrder = true;
+                    UIModule.log('尚未确认入队，3 秒后复查登录和订单，仅重试一次', 'warn');
+                    await waitUntil(Date.now() + 3000, active);
+                    if (!inWindow()) break;
+                    if (!await NetworkModule.checkLoginStatus()) throw new Error('请重新登录，已停止重试');
+                    if (!inWindow()) break;
+                    const again = await verifyOrder(train);
+                    if (!active()) return;
+                    if (again !== 'empty') return finish(orderHints[again] + '，请核对官网订单');
+                    if (!inWindow()) break;
+                    path = await NetworkModule.queryPath(config.trainDate);
+                    continue;
+                }
+                const phase = result.queued ? reason : (result.confirmationSent
+                    ? '入队结果未知 · ' : '尚未提交入队确认 · ') + reason;
+                return finish(phase + '。' + orderHints[state] + '，请核对官网订单');
+            }
+            if (active()) finish('查票时段结束，未提交订单');
+        } catch (error) {
+            if (active()) finish('任务中止：' + error.message);
+        }
     }
 
     // 启动 UI
+    window.addEventListener('pagehide', () => {
+        if (UIModule.getIsRunning()) UIModule.stop();
+    });
     setTimeout(() => {
         UIModule.init(startTask, stopTask);
         fetchStationMap(); // 启动时自动获取站点简码
